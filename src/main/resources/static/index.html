@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IT Support Ticket Assistant</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React 18 -->
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+
+  <!-- Babel (in-browser JSX transform) -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- SockJS + STOMP -->
+  <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@stomp/stompjs@7/bundles/stomp.umd.min.js"></script>
+
+  <style>
+    body { font-family: 'Segoe UI', system-ui, sans-serif; }
+    .chat-scroll { scroll-behavior: smooth; }
+    .thinking-dot { animation: blink 1.2s infinite; }
+    .thinking-dot:nth-child(2) { animation-delay: 0.4s; }
+    .thinking-dot:nth-child(3) { animation-delay: 0.8s; }
+    @keyframes blink { 0%,80%,100% { opacity: 0; } 40% { opacity: 1; } }
+    /* Markdown-ish formatting inside assistant bubbles */
+    .assistant-content p  { margin-bottom: 0.5rem; }
+    .assistant-content ul { list-style: disc; padding-left: 1.25rem; margin-bottom: 0.5rem; }
+    .assistant-content ol { list-style: decimal; padding-left: 1.25rem; margin-bottom: 0.5rem; }
+    .assistant-content code { background:#f3f4f6; border-radius:3px; padding:0 4px; font-size:0.85em; }
+    .assistant-content strong { font-weight:600; }
+  </style>
+</head>
+<body class="bg-gray-100 h-screen flex flex-col">
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ── Markdown-lite renderer ──────────────────────────────────────────────────
+function renderText(text) {
+  if (!text) return '';
+  return text
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g,     '<em>$1</em>')
+    .replace(/`(.+?)`/g,       '<code>$1</code>')
+    .replace(/\n/g,            '<br/>');
+}
+
+// ── Message bubble ──────────────────────────────────────────────────────────
+function MessageBubble({ msg }) {
+  if (msg.type === 'THINKING') {
+    return (
+      <div className="flex items-start gap-2 mb-4">
+        <div className="w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center text-white text-sm font-bold flex-shrink-0">AI</div>
+        <div className="bg-white rounded-2xl rounded-tl-sm px-4 py-3 shadow-sm flex items-center gap-1">
+          <span className="thinking-dot w-2 h-2 rounded-full bg-gray-400 inline-block"></span>
+          <span className="thinking-dot w-2 h-2 rounded-full bg-gray-400 inline-block"></span>
+          <span className="thinking-dot w-2 h-2 rounded-full bg-gray-400 inline-block"></span>
+        </div>
+      </div>
+    );
+  }
+
+  if (msg.type === 'USER') {
+    return (
+      <div className="flex justify-end mb-4">
+        <div className="bg-blue-600 text-white rounded-2xl rounded-tr-sm px-4 py-3 max-w-[75%] shadow-sm">
+          <p className="text-sm">{msg.content}</p>
+        </div>
+        <div className="w-8 h-8 rounded-full bg-gray-300 flex items-center justify-center text-gray-600 text-sm font-bold flex-shrink-0 ml-2">U</div>
+      </div>
+    );
+  }
+
+  if (msg.type === 'ERROR') {
+    return (
+      <div className="flex items-start gap-2 mb-4">
+        <div className="w-8 h-8 rounded-full bg-red-500 flex items-center justify-center text-white text-sm font-bold flex-shrink-0">!</div>
+        <div className="bg-red-50 border border-red-200 rounded-2xl rounded-tl-sm px-4 py-3 max-w-[75%] shadow-sm">
+          <p className="text-sm text-red-700">{msg.content}</p>
+        </div>
+      </div>
+    );
+  }
+
+  // ASSISTANT
+  return (
+    <div className="flex items-start gap-2 mb-4">
+      <div className="w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center text-white text-sm font-bold flex-shrink-0">AI</div>
+      <div className="bg-white rounded-2xl rounded-tl-sm px-4 py-3 max-w-[75%] shadow-sm">
+        <div
+          className="text-sm text-gray-800 assistant-content"
+          dangerouslySetInnerHTML={{ __html: renderText(msg.content) }}
+        />
+      </div>
+    </div>
+  );
+}
+
+// ── Elicitation card ────────────────────────────────────────────────────────
+function ElicitationCard({ elicitation, onSelect }) {
+  return (
+    <div className="flex items-start gap-2 mb-4">
+      <div className="w-8 h-8 rounded-full bg-amber-500 flex items-center justify-center text-white text-sm font-bold flex-shrink-0">?</div>
+      <div className="bg-amber-50 border border-amber-200 rounded-2xl rounded-tl-sm px-4 py-4 max-w-[85%] shadow-sm w-full">
+        <p className="text-sm font-semibold text-amber-800 mb-3">Assignee Disambiguation Required</p>
+        <p className="text-sm text-gray-700 mb-4">Multiple users were found. Please select the correct assignee:</p>
+        <div className="flex flex-col gap-2">
+          {elicitation.candidates.map(c => (
+            <button
+              key={c.id}
+              onClick={() => onSelect(c)}
+              className="text-left bg-white hover:bg-blue-50 border border-gray-200 hover:border-blue-400 rounded-xl px-4 py-3 transition-colors shadow-sm"
+            >
+              <p className="text-sm font-medium text-gray-900">{c.name}</p>
+              <p className="text-xs text-gray-500">{c.email}</p>
+              <p className="text-xs text-gray-400 font-mono mt-1">{c.id}</p>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ────────────────────────────────────────────────────────────────
+function App() {
+  const [messages, setMessages]         = useState([]);
+  const [input, setInput]               = useState('');
+  const [connected, setConnected]       = useState(false);
+  const [processing, setProcessing]     = useState(false);
+  const [elicitation, setElicitation]   = useState(null); // {message, candidates}
+
+  const stompRef    = useRef(null);
+  const chatEndRef  = useRef(null);
+  const inputRef    = useRef(null);
+
+  // ── Initial greeting ──────────────────────────────────────────────────────
+  useEffect(() => {
+    setMessages([{
+      id: Date.now(),
+      type: 'ASSISTANT',
+      content: 'Hello! I\'m your IT Support Ticket Assistant. I can help you create support tickets.\n\nTry saying something like:\n"Create an IT support ticket for Acme Corp and assign it to Joe. The issue is that the laptop is flickering."'
+    }]);
+  }, []);
+
+  // ── Auto-scroll ───────────────────────────────────────────────────────────
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, elicitation]);
+
+  // ── STOMP connection ──────────────────────────────────────────────────────
+  useEffect(() => {
+    const client = new StompJs.Client({
+      webSocketFactory: () => new SockJS('/ws'),
+      reconnectDelay: 5000,
+      onConnect: () => {
+        setConnected(true);
+
+        // Receive assistant/thinking/error messages
+        client.subscribe('/topic/chat', frame => {
+          const msg = JSON.parse(frame.body);
+          if (msg.type === 'THINKING') {
+            setProcessing(true);
+            // Replace any existing THINKING bubble
+            setMessages(prev => {
+              const filtered = prev.filter(m => m.type !== 'THINKING');
+              return [...filtered, { id: Date.now(), ...msg }];
+            });
+          } else {
+            setProcessing(false);
+            setMessages(prev => {
+              const filtered = prev.filter(m => m.type !== 'THINKING');
+              return [...filtered, { id: Date.now(), ...msg }];
+            });
+          }
+        });
+
+        // Receive elicitation requests
+        client.subscribe('/topic/elicitation', frame => {
+          const data = JSON.parse(frame.body);
+          setElicitation(data);
+          // Also add a chat bubble so the flow is visible in history
+          setMessages(prev => prev.filter(m => m.type !== 'THINKING'));
+          setProcessing(false);
+        });
+      },
+      onDisconnect: () => setConnected(false),
+      onStompError: () => setConnected(false),
+    });
+
+    client.activate();
+    stompRef.current = client;
+
+    return () => client.deactivate();
+  }, []);
+
+  // ── Send chat message ─────────────────────────────────────────────────────
+  const sendMessage = useCallback(() => {
+    const text = input.trim();
+    if (!text || !connected || processing || elicitation) return;
+
+    setMessages(prev => [...prev, { id: Date.now(), type: 'USER', content: text }]);
+    setInput('');
+    setProcessing(true);
+
+    stompRef.current.publish({
+      destination: '/app/chat',
+      body: JSON.stringify({ content: text }),
+    });
+
+    inputRef.current?.focus();
+  }, [input, connected, processing, elicitation]);
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  };
+
+  // ── Handle elicitation selection ──────────────────────────────────────────
+  const handleCandidateSelect = useCallback((candidate) => {
+    setElicitation(null);
+    setProcessing(true);
+
+    // Add a "user selected" bubble for context
+    setMessages(prev => [...prev, {
+      id: Date.now(),
+      type: 'USER',
+      content: `Selected: ${candidate.name} (${candidate.email})`,
+    }]);
+
+    stompRef.current.publish({
+      destination: '/app/elicitation-response',
+      body: JSON.stringify({
+        selectedId:   candidate.id,
+        selectedName: candidate.name,
+      }),
+    });
+  }, []);
+
+  // ── New chat ──────────────────────────────────────────────────────────────
+  const handleNewChat = useCallback(() => {
+    setMessages([]);
+    setElicitation(null);
+    setProcessing(false);
+    stompRef.current?.publish({ destination: '/app/new-chat', body: '{}' });
+  }, []);
+
+  // ── Render ────────────────────────────────────────────────────────────────
+  return (
+    <div className="flex flex-col h-screen max-w-3xl mx-auto bg-white shadow-xl">
+
+      {/* Header */}
+      <div className="bg-blue-600 text-white px-6 py-4 flex items-center justify-between shadow-md flex-shrink-0">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-full bg-blue-400 flex items-center justify-center text-xl">🎫</div>
+          <div>
+            <h1 className="font-bold text-lg leading-tight">IT Support Ticket Assistant</h1>
+            <p className="text-blue-200 text-xs">Powered by OpenAI + MCP</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3">
+          <span className={`w-2.5 h-2.5 rounded-full ${connected ? 'bg-green-400' : 'bg-red-400'}`}></span>
+          <span className="text-xs text-blue-200">{connected ? 'Connected' : 'Connecting…'}</span>
+          <button
+            onClick={handleNewChat}
+            className="ml-2 bg-blue-500 hover:bg-blue-400 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors"
+          >
+            New Chat
+          </button>
+        </div>
+      </div>
+
+      {/* Message list */}
+      <div className="flex-1 overflow-y-auto px-4 py-6 chat-scroll space-y-0">
+        {messages.map(msg => (
+          <MessageBubble key={msg.id} msg={msg} />
+        ))}
+
+        {/* Elicitation card (inline in chat flow) */}
+        {elicitation && (
+          <ElicitationCard
+            elicitation={elicitation}
+            onSelect={handleCandidateSelect}
+          />
+        )}
+
+        <div ref={chatEndRef} />
+      </div>
+
+      {/* Input area */}
+      <div className="border-t border-gray-200 px-4 py-4 bg-gray-50 flex-shrink-0">
+        {elicitation && (
+          <p className="text-xs text-amber-600 mb-2 text-center">
+            Please select an assignee above to continue…
+          </p>
+        )}
+        <div className="flex gap-3 items-end">
+          <textarea
+            ref={inputRef}
+            value={input}
+            onChange={e => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            disabled={!connected || processing || !!elicitation}
+            placeholder={
+              elicitation
+                ? 'Select an assignee above to continue…'
+                : processing
+                ? 'Processing…'
+                : 'Type your message… (Enter to send)'
+            }
+            rows={1}
+            className="flex-1 resize-none rounded-xl border border-gray-300 px-4 py-3 text-sm
+                       focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100
+                       disabled:bg-gray-100 disabled:text-gray-400 transition-colors"
+            style={{ minHeight: '48px', maxHeight: '140px' }}
+            onInput={e => {
+              e.target.style.height = 'auto';
+              e.target.style.height = Math.min(e.target.scrollHeight, 140) + 'px';
+            }}
+          />
+          <button
+            onClick={sendMessage}
+            disabled={!input.trim() || !connected || processing || !!elicitation}
+            className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white
+                       rounded-xl px-5 py-3 text-sm font-medium transition-colors flex-shrink-0"
+          >
+            {processing ? (
+              <span className="flex items-center gap-1">
+                <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24" fill="none">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/>
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"/>
+                </svg>
+              </span>
+            ) : 'Send'}
+          </button>
+        </div>
+        <p className="text-xs text-gray-400 mt-2 text-center">
+          Try: "Create a ticket for Acme Corp, assign to Joe, laptop is flickering"
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// ── Mount ──────────────────────────────────────────────────────────────────
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App />);
+</script>
+
+<div id="root" class="h-full"></div>
+
+</body>
+</html>
