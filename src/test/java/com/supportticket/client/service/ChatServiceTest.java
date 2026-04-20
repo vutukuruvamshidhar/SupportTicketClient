@@ -1,6 +1,8 @@
 package com.supportticket.client.service;
 
 import com.supportticket.client.model.ServerMessage;
+import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.spec.McpSchema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -26,12 +28,17 @@ import static org.mockito.Mockito.*;
  * ChatClient interactions are fully mocked. {@code processMessage} is called
  * directly (no Spring context) so {@code @Async} does not fire – the method
  * executes synchronously, making assertions straightforward.
+ *
+ * The MCP client is stubbed to throw on {@code readResource} so the ticket
+ * template gracefully falls back to an empty string (no template section in
+ * the prompt). This keeps tests decoupled from the MCP server.
  */
 @ExtendWith(MockitoExtension.class)
 class ChatServiceTest {
 
     @Mock private ChatClient chatClient;
     @Mock private SimpMessagingTemplate messagingTemplate;
+    @Mock private McpSyncClient mcpSyncClient;
     @Mock private ChatClient.ChatClientRequestSpec requestSpec;
     @Mock private ChatClient.CallResponseSpec callSpec;
 
@@ -39,7 +46,14 @@ class ChatServiceTest {
 
     @BeforeEach
     void setUp() {
-        chatService = new ChatService(chatClient, messagingTemplate);
+        chatService = new ChatService(chatClient, messagingTemplate, List.of(mcpSyncClient));
+
+        // Both MCP calls fall back gracefully when the server is unavailable in unit tests
+        lenient().when(mcpSyncClient.getPrompt(any()))
+                .thenThrow(new RuntimeException("MCP not available in unit tests"));
+        lenient().when(mcpSyncClient.listResources(any()))
+                .thenThrow(new RuntimeException("MCP not available in unit tests"));
+
         // Wire the ChatClient chain used by processMessage().
         // lenient() avoids UnnecessaryStubbingException in clearHistory tests
         // that never touch the ChatClient.
@@ -76,8 +90,7 @@ class ChatServiceTest {
         ArgumentCaptor<ServerMessage> captor = ArgumentCaptor.forClass(ServerMessage.class);
         verify(messagingTemplate, atLeastOnce()).convertAndSend(eq("/topic/chat"), captor.capture());
 
-        List<ServerMessage> messages = captor.getAllValues();
-        ServerMessage assistantMsg = messages.stream()
+        ServerMessage assistantMsg = captor.getAllValues().stream()
                 .filter(m -> "ASSISTANT".equals(m.getType()))
                 .findFirst()
                 .orElseThrow();
@@ -85,12 +98,17 @@ class ChatServiceTest {
     }
 
     @Test
-    void processMessage_passesSYSTEM_PROMPT_toChat() {
+    void processMessage_systemPromptContainsKeyInstructions() {
         when(callSpec.content()).thenReturn("ok");
 
         chatService.processMessage("session-1", "hello");
 
-        verify(requestSpec).system(ChatService.SYSTEM_PROMPT);
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(requestSpec).system(captor.capture());
+        assertThat(captor.getValue())
+                .contains("lookupAssignee")
+                .contains("lookupPriority")
+                .contains("createTicket");
     }
 
     @Test

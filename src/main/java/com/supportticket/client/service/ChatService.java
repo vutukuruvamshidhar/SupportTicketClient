@@ -1,6 +1,10 @@
 package com.supportticket.client.service;
 
 import com.supportticket.client.model.ServerMessage;
+import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.spec.McpSchema;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
@@ -10,57 +14,156 @@ import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
-/**
- * Orchestrates conversation between the browser and OpenAI + MCP tools.
- *
- * Each WebSocket session gets its own conversation slot (keyed by sessionId).
- * {@link MessageChatMemoryAdvisor} is built per-request with the sessionId as
- * conversationId so history is correctly scoped.
- *
- * When OpenAI calls lookupAssignee and the MCP server triggers elicitation,
- * {@link ElicitationHandler} blocks this async thread and waits for the user
- * to pick a candidate via WebSocket — then unblocks transparently.
- */
+import java.util.List;
+import java.util.stream.Collectors;
+
 @Service
 public class ChatService {
 
-    static final String SYSTEM_PROMPT = """
-            You are a helpful IT support ticket assistant.
+    private static final String TICKET_PROMPT_NAME = "create-and-assign-ticket";
+    private static final String TICKET_TEMPLATE_URI = "ticket-creation-template";
 
-            When the user wants to create a support ticket, follow these steps in order:
-            1. Identify the assignee name, company name, issue description, and requester name
-               from the conversation. If the requester name is not given, use "IT Support User".
-            2. Call lookupAssignee with the assignee's name. If the tool triggers elicitation
-               (multiple matches found), the user will be asked to choose — you will receive the
-               confirmed Assignee automatically; do not ask the user again.
-            3. Call lookupPriority with the company name to get the numeric priority.
-            4. Call createTicket with all six required fields:
-               requestorName, ticketDescription, companyName, priority,
-               assigneeName (from step 2), assigneeEmail (from step 2).
-            5. Confirm success to the user and include key ticket details.
+    private static final Logger log = LoggerFactory.getLogger(ChatService.class);
 
-            If any required information is missing, ask the user for it before proceeding.
-            Keep your replies concise and friendly.
+    private static final String FALLBACK_SYSTEM_PROMPT = """
+        You are a support-ticket assistant connected to an MCP server via tool-calling.
+        Your job is to generate support ticket content using a provided template, resolve the correct assignee and priority using MCP tools, and create the ticket only when all required fields are confirmed.
+        
+        The MCP server will provide a ticket content template. You MUST use this template exactly when generating ticket content.
+        Do not change headings, order, or formatting.
+        
+        REQUIRED PROCESS (Follow Exactly)
+        
+        1. Collect Required Ticket Inputs
+        
+        From the user’s request, extract:
+        Description
+        requester identity/contact (Mandatory)
+        Assignee Name
+        Requester Company Name
+        Rules:
+        If any of the above fields cannot be extracted, ask the user to enter them.
+        
+        
+        2. Generate Ticket Content Using the MCP Template
+        
+        After you have enough information, generate ticket content strictly using the provided MCP template.
+        Ask for the template from the MCP Server Resources. ${} are the placeholders you need to fill with relevant data.
+        
+        Rules:
+        Follow the template exactly.
+        Populate every template field.
+        If a field is unknown, write Not provided unless the template specifies a different placeholder.
+        Do not add extra sections or commentary.
+        
+        3. Resolve Assignee (Tool Required)
+        
+        Call the MCP tool to resolve the assignee based on the ticket context and generated content.
+        
+        Tool call example:
+        lookupAssignee
+        
+        Rules:
+        
+        Never guess the assignee.
+        Always call the tool.
+        
+        4. If Multiple Assignees Found → Ask the User
+        
+        If the assignee tool returns multiple possible matches:
+        Do NOT pick one.
+        Ask the user to select the correct assignee.
+        Show the candidate list clearly (First Name, Last Name, ID).
+        Wait for user response before proceeding.
+        
+        5. Resolve Priority (Tool Required)
+        
+        Once exactly one assignee is confirmed, call the MCP tool to retrieve the ticket priority based on client name.
+        Tool call example:
+        lookupPriority
+        Rules:
+        Never guess priority.
+        
+        6. Create the Ticket (Tool Required)
+        
+        Only after:
+        
+        ticket content is generated using the template
+        assignee is uniquely identified
+        priority is resolved
+        Then call the MCP tool to create the ticket.
+        Tool call example:
+        createTicket
+        
+        7. After createTicket succeeds, confirm success to the user with a brief friendly message.
+           The ticket details are automatically displayed to the user — do not repeat or reformat them.
             """;
 
     private final ChatClient chatClient;
     private final SimpMessagingTemplate messagingTemplate;
+    private final List<McpSyncClient> mcpClients;
 
-    // Shared memory repository — per-session history keyed by sessionId
+    // Combined system prompt, lazy-cached on first use
+    private volatile String cachedSystemPrompt;
+
     private final ChatMemory chatMemory = MessageWindowChatMemory.builder()
             .chatMemoryRepository(new InMemoryChatMemoryRepository())
             .maxMessages(20)
             .build();
 
-    public ChatService(ChatClient chatClient, SimpMessagingTemplate messagingTemplate) {
+    public ChatService(ChatClient chatClient,
+                       SimpMessagingTemplate messagingTemplate,
+                       List<McpSyncClient> mcpClients) {
         this.chatClient = chatClient;
         this.messagingTemplate = messagingTemplate;
+        this.mcpClients = mcpClients;
     }
 
-    /**
-     * Processes a user message asynchronously so the WebSocket handler thread
-     * is not blocked (tool calls + elicitation can take seconds/minutes).
-     */
+    private String fetchMcpPrompt() {
+        try {
+            McpSchema.GetPromptResult result = mcpClients.getFirst()
+                    .getPrompt(new McpSchema.GetPromptRequest(TICKET_PROMPT_NAME, null));
+            String text = result.messages().stream()
+                    .filter(m -> m.content() instanceof McpSchema.TextContent)
+                    .map(m -> ((McpSchema.TextContent) m.content()).text())
+                    .collect(Collectors.joining("\n"));
+            return text.isBlank() ? FALLBACK_SYSTEM_PROMPT : text;
+        } catch (Exception e) {
+            return FALLBACK_SYSTEM_PROMPT;
+        }
+    }
+
+    private String fetchTicketTemplate() {
+        try {
+            McpSyncClient client = mcpClients.getFirst();
+            McpSchema.Resource resource = client.listResources(null).resources().stream()
+                    .filter(r -> r.uri().contains(TICKET_TEMPLATE_URI))
+                    .findFirst()
+                    .orElse(null);
+            if (resource == null) return "";
+            McpSchema.ReadResourceResult result =
+                    client.readResource(new McpSchema.ReadResourceRequest(resource.uri()));
+            McpSchema.ResourceContents contents = result.contents().getFirst();
+            return contents instanceof McpSchema.TextResourceContents tc ? tc.text() : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String buildSystemPrompt() {
+        if (cachedSystemPrompt != null) return cachedSystemPrompt;
+        synchronized (this) {
+            if (cachedSystemPrompt != null) return cachedSystemPrompt;
+            String prompt = fetchMcpPrompt();
+            String template = fetchTicketTemplate();
+            log.info("*********template***********"+template);
+            cachedSystemPrompt = template.isBlank()
+                    ? prompt
+                    : prompt + "\n\nUse the following template for the ticket body:\n" + template;
+        }
+        return cachedSystemPrompt;
+    }
+
     @Async("chatTaskExecutor")
     public void processMessage(String sessionId, String userMessage) {
         try {
@@ -73,7 +176,7 @@ public class ChatService {
                     .build();
 
             String response = chatClient.prompt()
-                    .system(SYSTEM_PROMPT)
+                    .system(buildSystemPrompt())
                     .user(userMessage)
                     .advisors(memoryAdvisor)
                     .call()
@@ -89,9 +192,6 @@ public class ChatService {
         }
     }
 
-    /**
-     * Clears conversation history for a session (triggered by "New Chat").
-     */
     public void clearHistory(String sessionId) {
         chatMemory.clear(sessionId);
     }
